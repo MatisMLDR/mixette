@@ -1,0 +1,16 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "NSAudioCaptureUsageDescription": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mixette lit le son de chaque app pour en régler le volume. Rien n'est enregistré ni envoyé."
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}
