@@ -81,14 +81,23 @@ nonisolated final class DDCDisplay: @unchecked Sendable {
 /// Finds the DDC service of each external display.
 ///
 /// Each external display has a framebuffer (`dispextN/IOMobileFramebufferShim`, with the EDID's
-/// vendor, product and serial) and a `dispextN:…/DCPAVServiceProxy`. The vendor, product and serial
-/// are matched against CoreGraphics' display; two identical displays are paired in registry order.
+/// vendor, product and serial) and a `dispextN:…/DCPAVServiceProxy`. CoreDisplay names the framebuffer
+/// that drives each display (`IODisplayLocation`), which pairs them exactly, even two displays of one
+/// model that report the same serial (two LG FULL HD, tested 2026-12-03). Without it, the EDID's vendor,
+/// product and serial are matched, and only when a single framebuffer fits: DDC sent to the wrong
+/// display is worse than none.
 nonisolated enum DDCDiscovery {
     private struct Framebuffer {
         let token: String
         let vendor: Int
         let product: Int
         let serial: Int
+
+        func fits(_ id: CGDirectDisplayID) -> Bool {
+            let serial = Int(CGDisplaySerialNumber(id))
+            return vendor == Int(CGDisplayVendorNumber(id)) && product == Int(CGDisplayModelNumber(id))
+                && (self.serial == serial || self.serial == 0 || serial == 0)
+        }
     }
 
     static func displays(for ids: [CGDirectDisplayID]) -> [CGDirectDisplayID: DDCDisplay] {
@@ -99,6 +108,20 @@ nonisolated enum DDCDiscovery {
             else { return }
             services[token] = service
         }
+
+        var result: [CGDirectDisplayID: DDCDisplay] = [:]
+        var unmatched: [CGDirectDisplayID] = []
+        for id in ids {
+            if let token = CoreDisplayInfo.framebufferPath(id).flatMap({ DDCPacket.framebufferToken(in: $0) }),
+                let service = services.removeValue(forKey: token)
+            {
+                result[id] = DDCDisplay(token: token, service: service)
+            } else {
+                unmatched.append(id)
+            }
+        }
+        guard !unmatched.isEmpty else { return result }
+
         var framebuffers: [Framebuffer] = []
         forEach("IOMobileFramebufferShim") { entry, path in
             guard let token = DDCPacket.framebufferToken(in: path), services[token] != nil,
@@ -111,20 +134,12 @@ nonisolated enum DDCDiscovery {
                 product: attributes["ProductID"] as? Int ?? -1,
                 serial: attributes["SerialNumber"] as? Int ?? 0))
         }
-        framebuffers.sort { $0.token.localizedStandardCompare($1.token) == .orderedAscending }
-
-        var result: [CGDirectDisplayID: DDCDisplay] = [:]
-        var used = Set<String>()
-        for id in ids.sorted() {
-            let vendor = Int(CGDisplayVendorNumber(id))
-            let product = Int(CGDisplayModelNumber(id))
-            let serial = Int(CGDisplaySerialNumber(id))
-            let match = framebuffers.first { framebuffer in
-                !used.contains(framebuffer.token) && framebuffer.vendor == vendor && framebuffer.product == product
-                    && (framebuffer.serial == serial || framebuffer.serial == 0 || serial == 0)
-            }
-            guard let match, let service = services[match.token] else { continue }
-            used.insert(match.token)
+        for id in unmatched {
+            let candidates = framebuffers.filter { $0.fits(id) }
+            // Another display it could be: the pairing would be a guess.
+            guard candidates.count == 1, let match = candidates.first,
+                unmatched.filter({ match.fits($0) }).count == 1, let service = services[match.token]
+            else { continue }
             result[id] = DDCDisplay(token: match.token, service: service)
         }
         return result
@@ -146,6 +161,22 @@ nonisolated enum DDCDiscovery {
 
     private static func property(_ entry: io_registry_entry_t, _ key: String) -> Any? {
         IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+    }
+}
+
+/// CoreDisplay's description of a display (private): `IODisplayLocation` is the IORegistry path of the
+/// framebuffer that drives it, `…/dispext0@B0000000/IOMobileFramebufferShim`.
+nonisolated enum CoreDisplayInfo {
+    private typealias CreateInfo = @convention(c) (CGDirectDisplayID) -> Unmanaged<CFDictionary>?
+
+    nonisolated(unsafe) private static let framework = dlopen(
+        "/System/Library/Frameworks/CoreDisplay.framework/CoreDisplay", RTLD_NOW)
+    private static let createInfoFunction = dlsym(framework, "CoreDisplay_DisplayCreateInfoDictionary")
+        .map { unsafeBitCast($0, to: CreateInfo.self) }
+
+    static func framebufferPath(_ id: CGDirectDisplayID) -> String? {
+        guard let info = createInfoFunction?(id)?.takeRetainedValue() as? [String: Any] else { return nil }
+        return info["IODisplayLocation"] as? String
     }
 }
 

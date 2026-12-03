@@ -4,6 +4,11 @@ All notable changes to Mixette are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+### Fixed
+
+- Backlight control (DDC) of two identical displays: the slider and the brightness keys now change the display they belong to, not the other one
+- Two identical displays each keep their own brightness and method
+
 ## [1.0.0]
 
 First public release.

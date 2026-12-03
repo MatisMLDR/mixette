@@ -37,6 +37,8 @@ struct DisplayRow: Identifiable, Equatable {
     @ObservationIgnored private var saved: [String: Double]
     /// Method chosen per display from the menu ("ddc" / "software"); software when absent.
     @ObservationIgnored private var methods: [String: String]
+    /// The key each connected display's settings are saved under.
+    @ObservationIgnored private var storageKeys: [CGDirectDisplayID: String] = [:]
     @ObservationIgnored private let keys = BrightnessKeys()
     @ObservationIgnored private let hud = BrightnessHUD()
     @ObservationIgnored private let dimmer = GammaDimmer()
@@ -101,7 +103,7 @@ struct DisplayRow: Identifiable, Equatable {
             fades[id] = nil
             apply(displays[index], at: value)
         }
-        saved[Self.storageKey(id)] = value
+        saved[storageKey(id)] = value
         UserDefaults.standard.set(saved, forKey: Self.savedKey)
     }
 
@@ -116,7 +118,7 @@ struct DisplayRow: Identifiable, Equatable {
         // The value now applies through the other method.
         displays[index].isKnown = true
         apply(displays[index], at: displays[index].brightness)
-        methods[Self.storageKey(id)] = control.rawValue
+        methods[storageKey(id)] = control.rawValue
         UserDefaults.standard.set(methods, forKey: Self.methodsKey)
         log.info("\(self.displays[index].name, privacy: .public): \(control.rawValue, privacy: .public) chosen")
     }
@@ -212,20 +214,30 @@ struct DisplayRow: Identifiable, Equatable {
         let external = screens.map(\.0).filter { CGDisplayIsBuiltin($0) == 0 && !NativeBrightness.canChange($0) }
         ddc = DDCDiscovery.displays(for: external)
 
+        // Two displays of one model can share vendor, model and serial (cheap displays repeat a serial):
+        // each then also gets the UUID macOS keeps for it, so it has its own settings.
+        let bases = screens.map { Self.baseKey($0.0) }
+        storageKeys = [:]
+        for ((id, _), base) in zip(screens, bases) {
+            storageKeys[id] = bases.filter { $0 == base }.count > 1 ? Self.uuidKey(id, base: base) : base
+        }
+
         var rows: [DisplayRow] = []
         for (id, screen) in screens {
-            let key = Self.storageKey(id)
+            let key = storageKey(id)
+            // A display told apart from its twin starts from the settings they used to share.
+            let base = Self.baseKey(id)
             let hasDDC = ddc[id] != nil
             let control: DisplayRow.Control
             if NativeBrightness.canChange(id) {
                 control = .native
-            } else if hasDDC, methods[key] == DisplayRow.Control.ddc.rawValue {
+            } else if hasDDC, (methods[key] ?? methods[base]) == DisplayRow.Control.ddc.rawValue {
                 control = .ddc
             } else {
                 control = .software
             }
             let previous = displays.first { $0.id == id }
-            let stored = saved[key]
+            let stored = saved[key] ?? saved[base]
             var row = DisplayRow(
                 id: id, name: screen.localizedName, isBuiltin: CGDisplayIsBuiltin(id) != 0, control: control,
                 hasDDC: hasDDC, brightness: previous?.brightness ?? stored ?? 1,
@@ -245,7 +257,7 @@ struct DisplayRow: Identifiable, Equatable {
         }
         if rows != displays { displays = rows }
         log.info(
-            "displays: \(rows.map { "\($0.name) [\($0.control.rawValue)] \(self.ddc[$0.id]?.token ?? "no DDC")" }.joined(separator: ", "), privacy: .public)"
+            "displays: \(rows.map { "\($0.name) #\($0.id) [\($0.control.rawValue)] \(self.ddc[$0.id]?.token ?? "no DDC")" }.joined(separator: ", "), privacy: .public)"
         )
     }
 
@@ -253,8 +265,17 @@ struct DisplayRow: Identifiable, Equatable {
         screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
     }
 
+    private func storageKey(_ id: CGDirectDisplayID) -> String {
+        storageKeys[id] ?? Self.baseKey(id)
+    }
+
     /// Display IDs can change between connections: settings are saved by vendor, model and serial.
-    private static func storageKey(_ id: CGDirectDisplayID) -> String {
+    private static func baseKey(_ id: CGDirectDisplayID) -> String {
         "\(CGDisplayVendorNumber(id))-\(CGDisplayModelNumber(id))-\(CGDisplaySerialNumber(id))"
+    }
+
+    private static func uuidKey(_ id: CGDirectDisplayID, base: String) -> String {
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return "\(base)-\(id)" }
+        return "\(base)-\(CFUUIDCreateString(nil, uuid) as String)"
     }
 }
