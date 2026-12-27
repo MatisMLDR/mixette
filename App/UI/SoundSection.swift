@@ -23,7 +23,8 @@ struct SoundSection: View {
                 rowList
             }
         }
-        .onAppear { model.refreshPermission() }
+        .onAppear { model.setPanelVisible(true) }
+        .onDisappear { model.setPanelVisible(false) }
     }
 
     private var rowList: some View {

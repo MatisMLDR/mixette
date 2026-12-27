@@ -20,6 +20,7 @@ nonisolated final class AppTap {
     let renderer: TapRenderer
     /// Logged once so a wrong stream layout shows up in Console.
     private(set) var layout = ""
+    private(set) var isRunning = false
 
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
@@ -79,13 +80,50 @@ nonisolated final class AppTap {
             AudioDeviceCreateIOProcIDWithBlock(&ioProc, aggregateID, nil) { _, input, _, output, _ in
                 renderer.render(input: input, output: output)
             }, "AudioDeviceCreateIOProcIDWithBlock")
+        if inputs.count > 1, let ioProc {
+            disableDeviceInputStreams(streamCount: inputs.count, ioProc: ioProc)
+        }
+        try start()
+    }
+
+    /// Starts the aggregate device's IOProc so the tap actively renders audio.
+    func start() throws {
+        guard !isRunning, aggregateID != kAudioObjectUnknown, let ioProc else { return }
+        renderer.syncCurrentGain()
         try check(AudioDeviceStart(aggregateID, ioProc), "AudioDeviceStart")
+        isRunning = true
+    }
+
+    /// Stops the aggregate device's IOProc while the app is silent so it consumes zero audio CPU.
+    func stop() {
+        guard isRunning, aggregateID != kAudioObjectUnknown, let ioProc else { return }
+        AudioDeviceStop(aggregateID, ioProc)
+        isRunning = false
+    }
+
+    /// Disables the output device's own microphone streams on duplex hardware (AirPods, USB headsets)
+    /// so only the process tap stream (the last input) is active. Best-effort: ignored if unsupported.
+    private func disableDeviceInputStreams(streamCount: Int, ioProc: AudioDeviceIOProcID) {
+        guard let flagsOffset = MemoryLayout<AudioHardwareIOProcStreamUsage>.offset(of: \.mStreamIsOn) else { return }
+        let byteCount = flagsOffset + streamCount * MemoryLayout<UInt32>.stride
+        let buffer = UnsafeMutableRawPointer.allocate(
+            byteCount: byteCount, alignment: MemoryLayout<AudioHardwareIOProcStreamUsage>.alignment)
+        defer { buffer.deallocate() }
+        buffer.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
+        let usage = buffer.assumingMemoryBound(to: AudioHardwareIOProcStreamUsage.self)
+        usage.pointee.mIOProc = unsafeBitCast(ioProc, to: UnsafeMutableRawPointer.self)
+        usage.pointee.mNumberStreams = UInt32(streamCount)
+        let flags = buffer.advanced(by: flagsOffset).assumingMemoryBound(to: UInt32.self)
+        // Enable only the last input stream (the process tap).
+        flags[streamCount - 1] = 1
+        var address = AudioObjects.address(kAudioDevicePropertyIOProcStreamUsage, scope: kAudioObjectPropertyScopeInput)
+        _ = AudioObjectSetPropertyData(aggregateID, &address, 0, nil, UInt32(byteCount), buffer)
     }
 
     func invalidate() {
         if aggregateID != kAudioObjectUnknown {
             if let ioProc {
-                AudioDeviceStop(aggregateID, ioProc)
+                if isRunning { AudioDeviceStop(aggregateID, ioProc) }
                 AudioDeviceDestroyIOProcID(aggregateID, ioProc)
             }
             AudioHardwareDestroyAggregateDevice(aggregateID)
@@ -93,6 +131,7 @@ nonisolated final class AppTap {
         if tapID != kAudioObjectUnknown {
             AudioHardwareDestroyProcessTap(tapID)
         }
+        isRunning = false
         ioProc = nil
         aggregateID = AudioObjectID(kAudioObjectUnknown)
         tapID = AudioObjectID(kAudioObjectUnknown)

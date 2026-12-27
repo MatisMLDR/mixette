@@ -24,6 +24,13 @@ struct MixerRow: Identifiable, Equatable {
     var setting: AppSetting
     /// Why the volume cannot be applied, if it cannot.
     var failure: String?
+
+    /// Ignores sub-minute jitter in `.recent(seconds)` so SwiftUI only diffs when visible state changes.
+    static func == (lhs: MixerRow, rhs: MixerRow) -> Bool {
+        lhs.id == rhs.id && lhs.name == rhs.name && lhs.kind == rhs.kind && lhs.iconPath == rhs.iconPath
+            && lhs.detail == rhs.detail && lhs.setting == rhs.setting && lhs.failure == rhs.failure
+            && lhs.recency.displaysSame(as: rhs.recency)
+    }
 }
 
 @Observable @MainActor final class MixerModel {
@@ -32,6 +39,8 @@ struct MixerRow: Identifiable, Equatable {
 
     private(set) var rows: [MixerRow] = []
     private(set) var permission = AudioCapturePermission.status()
+    /// Stored separately so `MenuBarExtra` only re-renders when the mute state flips, not on every row update.
+    private(set) var hasMutedRow = false
 
     private struct Group {
         var identity: AppIdentity
@@ -47,26 +56,42 @@ struct MixerRow: Identifiable, Equatable {
     @ObservationIgnored private var lastOutput: [String: Date] = [:]
     @ObservationIgnored private var settings: [String: AppSetting]
     @ObservationIgnored private var requestingPermission = false
-    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var permissionPrompted = false
+    @ObservationIgnored private var panelVisible = false
+    @ObservationIgnored private var recencyTimer: Timer?
+    @ObservationIgnored private var saveTimer: Timer?
+    @ObservationIgnored private var settingsDirty = false
     @ObservationIgnored private static let settingsKey = "settings"
     @ObservationIgnored private var loggedPlaying: [String] = []
     @ObservationIgnored private let log = Logger(subsystem: "app.matis.mixette", category: "apps")
-
-    var hasMutedRow: Bool { rows.contains { $0.setting.muted } }
 
     init() {
         settings = Self.loadSettings()
         monitor.onChange = { [weak self] in self?.processesChanged() }
         taps.onOutputChange = { [weak self] in self?.reconcileTaps() }
         monitor.start()
-        // Ages the "N min ago" labels and drops rows past the recent window.
-        timer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.rebuildRows() }
-        }
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.taps.removeAll() }
+            MainActor.assumeIsolated {
+                self?.flushSettings()
+                self?.taps.removeAll()
+            }
+        }
+    }
+
+    // MARK: - Panel lifecycle
+
+    /// Runs the recency timer only while the panel is open: zero idle wakeups while closed.
+    func setPanelVisible(_ visible: Bool) {
+        guard panelVisible != visible else { return }
+        panelVisible = visible
+        if visible {
+            refreshPermission()
+            rebuildRows()
+        } else {
+            recencyTimer?.invalidate()
+            recencyTimer = nil
         }
     }
 
@@ -84,8 +109,9 @@ struct MixerRow: Identifiable, Equatable {
         update(key) { $0 = AppSetting() }
     }
 
-    /// Called when the panel opens: the user may have changed the grant in System Settings.
+    /// Called when the panel opens or the user clicks Check Again: the grant may have changed in System Settings.
     func refreshPermission() {
+        permissionPrompted = false
         let status = AudioCapturePermission.status()
         guard status != permission else { return }
         permission = status
@@ -102,8 +128,15 @@ struct MixerRow: Identifiable, Equatable {
         change(&setting)
         guard setting != before else { return }
         settings[key] = setting.isDefault ? nil : setting
-        saveSettings()
-        if let index = rows.firstIndex(where: { $0.id == key }) { rows[index].setting = setting }
+        scheduleSaveSettings()
+        if let index = rows.firstIndex(where: { $0.id == key }) {
+            if rows[index].recency == .idle && setting.isDefault {
+                rebuildRows()
+            } else {
+                rows[index].setting = setting
+                updateHasMutedRow()
+            }
+        }
         // While a slider moves only the atomic gain changes; a tap is created or removed at the edges.
         if setting.isDefault || !taps.setGain(setting.gain, for: key) {
             reconcileTaps()
@@ -130,6 +163,10 @@ struct MixerRow: Identifiable, Equatable {
         for (key, group) in groups where group.isPlaying && updated[key]?.isPlaying != true {
             lastOutput[key] = now
         }
+        // Prune expired timestamps so memory stays bounded over long uptimes.
+        lastOutput = lastOutput.filter { key, date in
+            updated[key]?.isPlaying == true || now.timeIntervalSince(date) <= Self.recentWindow
+        }
         groups = updated
         let playing = groups.values.filter(\.isPlaying).map { "\($0.identity.name) [\($0.identity.key)]" }.sorted()
         if playing != loggedPlaying {
@@ -144,7 +181,9 @@ struct MixerRow: Identifiable, Equatable {
         var requests: [String: TapController.Request] = [:]
         for (key, group) in groups {
             guard let setting = settings[key], !setting.isDefault else { continue }
-            requests[key] = .init(name: group.identity.name, processes: group.processes.sorted(), gain: setting.gain)
+            requests[key] = .init(
+                name: group.identity.name, processes: group.processes.sorted(), gain: setting.gain,
+                isPlaying: group.isPlaying)
         }
         guard !requests.isEmpty else { return applyTaps([:]) }
         switch permission {
@@ -167,13 +206,14 @@ struct MixerRow: Identifiable, Equatable {
     }
 
     private func requestPermission() {
-        guard !requestingPermission else { return }
+        guard !requestingPermission, !permissionPrompted else { return }
         requestingPermission = true
+        permissionPrompted = true
         Task {
             _ = await AudioCapturePermission.request()
             requestingPermission = false
             permission = AudioCapturePermission.status()
-            reconcileTaps()
+            if permission == .authorized { reconcileTaps() }
         }
     }
 
@@ -195,6 +235,29 @@ struct MixerRow: Identifiable, Equatable {
         }
         rows.sort(by: Self.order)
         if rows != self.rows { self.rows = rows }
+        updateHasMutedRow()
+        scheduleRecencyTimer(for: rows)
+    }
+
+    private func updateHasMutedRow() {
+        let muted = rows.contains { $0.setting.muted }
+        if muted != hasMutedRow { hasMutedRow = muted }
+    }
+
+    /// Schedules a single one-shot timer for the next visible label change or expiry while the panel is open.
+    private func scheduleRecencyTimer(for currentRows: [MixerRow]) {
+        recencyTimer?.invalidate()
+        recencyTimer = nil
+        guard panelVisible else { return }
+        let nextDelay = currentRows.compactMap { $0.recency.nextTransitionDelay(window: Self.recentWindow) }.min()
+        guard let nextDelay else { return }
+        // Fire slightly past the boundary so `Date()` has cleanly crossed it.
+        let delay = nextDelay + 0.05
+        let timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.rebuildRows() }
+        }
+        timer.tolerance = min(1, delay * 0.1)
+        recencyTimer = timer
     }
 
     /// Playing apps first, then the most recent; by name within each.
@@ -221,7 +284,22 @@ struct MixerRow: Identifiable, Equatable {
         return settings
     }
 
-    private func saveSettings() {
+    /// Coalesces rapid slider updates into a single UserDefaults write.
+    private func scheduleSaveSettings() {
+        settingsDirty = true
+        saveTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushSettings() }
+        }
+        timer.tolerance = 0.1
+        saveTimer = timer
+    }
+
+    private func flushSettings() {
+        saveTimer?.invalidate()
+        saveTimer = nil
+        guard settingsDirty else { return }
+        settingsDirty = false
         guard let data = try? JSONEncoder().encode(settings) else { return }
         UserDefaults.standard.set(data, forKey: Self.settingsKey)
     }

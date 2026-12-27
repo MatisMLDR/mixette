@@ -11,6 +11,7 @@ struct MixerChecks {
         checkDDC()
         checkSteps()
         checkFade()
+        checkScreenLocator()
         print("MixerChecks: OK")
     }
 
@@ -49,6 +50,15 @@ struct MixerChecks {
                      "Past the window: hidden")
         precondition(Recency.recent(30).label == "Just now")
         precondition(Recency.recent(185).label == "3 min ago")
+        precondition(Recency.recent(10).displaysSame(as: .recent(59)), "Same minute bucket renders identically")
+        precondition(!Recency.recent(59).displaysSame(as: .recent(60)), "Crossing a minute boundary changes the label")
+        precondition(!Recency.playing.displaysSame(as: .recent(0)))
+        precondition(Recency.playing.nextTransitionDelay(window: window) == nil)
+        precondition(Recency.idle.nextTransitionDelay(window: window) == nil)
+        precondition(abs((Recency.recent(30).nextTransitionDelay(window: window) ?? 0) - 30) < 1e-9,
+                     "Next label change is at the 1-minute mark")
+        precondition(abs((Recency.recent(595).nextTransitionDelay(window: window) ?? 0) - 5) < 1e-9,
+                     "Near expiry: timer fires at window end")
     }
 
     /// Builds interleaved Float32 buffers, renders, and returns the output samples per buffer.
@@ -131,6 +141,43 @@ struct MixerChecks {
         precondition(levels.input == 1 && levels.output == 1 && levels.buffers == 3,
                      "Peaks and buffer count for the log (an empty input renders nothing)")
         precondition(unity.takeLevels().input == 0, "Peaks reset once read")
+
+        // SIMD4 fast path with odd sample count (not a multiple of 4) and scalar tail.
+        let oddFrames = 5
+        let oddMono = (channels: 1, samples: [Float](repeating: 0.8, count: oddFrames))
+        let quarter = TapRenderer(gain: 0.25)
+        out = render(quarter, inputs: [oddMono], outputs: [1], frames: oddFrames)
+        precondition(out[0].allSatisfy { close($0, 0.2) }, "Odd-length contiguous SIMD + tail matches exact gain")
+        let oddLevels = quarter.takeLevels()
+        precondition(close(oddLevels.input, 0.8) && close(oddLevels.output, 0.2) && oddLevels.buffers == 1)
+
+        // Muted steady fast path still tracks input peak while zeroing output.
+        let mutedSteady = TapRenderer(gain: 0)
+        out = render(mutedSteady, inputs: [stereo], outputs: [2], frames: frames)
+        precondition(out[0].allSatisfy { $0 == 0 })
+        let mutedLevels = mutedSteady.takeLevels()
+        precondition(close(mutedLevels.input, 1) && mutedLevels.output == 0 && mutedLevels.buffers == 1)
+
+        // Split-mono output streams: a mono tap feeds both output streams.
+        let splitMono = TapRenderer(gain: 0.5)
+        out = render(splitMono, inputs: [(channels: 1, samples: [1, 1, 1, 1])], outputs: [1, 1], frames: frames)
+        precondition(out[0].allSatisfy { close($0, 0.5) } && out[1].allSatisfy { close($0, 0.5) },
+                     "Mono tap feeds both split-mono output streams")
+
+        // Tail frames beyond input frame count are zeroed in the fast path.
+        let shortStereo = (channels: 2, samples: [Float](repeating: 1, count: 4))  // 2 stereo frames
+        let tailCheck = TapRenderer(gain: 0.5)
+        out = render(tailCheck, inputs: [shortStereo], outputs: [2], frames: 4)  // 4 stereo output frames
+        precondition(out[0][0..<4].allSatisfy { close($0, 0.5) } && out[0][4..<8].allSatisfy { $0 == 0 },
+                     "Output frames past input frame count are zeroed")
+
+        // Large-buffer gain ramp has zero floating-point drift at the end of the buffer.
+        let bigFrames = 512
+        let bigStereo = (channels: 2, samples: [Float](repeating: 1, count: bigFrames * 2))
+        let ramper = TapRenderer(gain: 0.1)
+        ramper.setGain(0.9)
+        out = render(ramper, inputs: [bigStereo], outputs: [2], frames: bigFrames)
+        precondition(close(out[0].last!, 0.9), "512-frame ramp lands cleanly on target gain")
     }
 
     static func checkDDC() {
@@ -165,5 +212,20 @@ struct MixerChecks {
         precondition(abs(half.value - (0.5 - 0.25 * 0.875)) < 1e-9 && !half.done, "Ease-out: most of the way at half time")
         precondition(BrightnessFade.level(from: 0.5, to: 0.25, elapsed: d) == (0.25, true), "Lands exactly on the target")
         precondition(BrightnessFade.level(from: 0.5, to: 0.25, elapsed: d * 3) == (0.25, true), "Stays on the target after")
+    }
+
+    static func checkScreenLocator() {
+        let frames = [
+            CGRect(x: 0, y: 0, width: 1440, height: 900),
+            CGRect(x: 1440, y: 0, width: 1920, height: 1080),
+        ]
+        precondition(ScreenLocator.index(of: CGPoint(x: 100, y: 100), in: frames) == 0)
+        precondition(ScreenLocator.index(of: CGPoint(x: 1440, y: 500), in: frames) == 1,
+                     "Shared vertical edge belongs to the right screen")
+        precondition(ScreenLocator.index(of: CGPoint(x: 3360, y: 1080), in: frames) == 1,
+                     "Top-right corner still matches the rightmost screen")
+        precondition(ScreenLocator.index(of: CGPoint(x: 500, y: 900), in: frames) == 0,
+                     "Top edge still matches the screen below it")
+        precondition(ScreenLocator.index(of: CGPoint(x: -10, y: 500), in: frames) == nil)
     }
 }

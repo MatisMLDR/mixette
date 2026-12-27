@@ -23,7 +23,16 @@ struct AppIdentity: Hashable, Sendable {
 /// - Others go to the first `.app` in their path (Chrome for its Helpers), else to the app of their
 ///   responsible process (Safari for `com.apple.WebKit.GPU`).
 @MainActor final class IdentityResolver {
+    private struct BundleMetadata {
+        let key: String
+        let name: String
+    }
+
     private var cache: [pid_t: AppIdentity] = [:]
+    /// Cached `launchd_sim` PID → simulator identity so sibling simulator processes avoid `KERN_PROCARGS2`.
+    private var launchdSims: [pid_t: (udid: String, name: String)] = [:]
+    /// Cached `.app` bundle metadata so helper processes (Chrome, Safari, Electron) skip repeated Info.plist reads.
+    private var appMetadata: [String: BundleMetadata] = [:]
     private var simulatorNames: [String: String] = [:]
     private let ownPID = getpid()
     private var foundSimulatorAppPath: String?
@@ -61,6 +70,11 @@ struct AppIdentity: Hashable, Sendable {
     /// Forgets dead processes, so a reused PID is resolved again.
     func prune(alive: Set<pid_t>) {
         cache = cache.filter { alive.contains($0.key) }
+        if !launchdSims.isEmpty {
+            launchdSims = launchdSims.filter { pid, _ in
+                LibProc.bsdInfo(of: pid)?.name == "launchd_sim"
+            }
+        }
     }
 
     private func resolve(pid: pid_t, bundleID: String?) -> AppIdentity {
@@ -71,20 +85,31 @@ struct AppIdentity: Hashable, Sendable {
                 iconPath: simulatorAppPath, detail: ProcessPaths.simulatorAppName(path: path))
         }
         // Own path first: a program run from a terminal is "responsible" to the terminal.
-        let responsible = Responsibility.pid(for: pid)
-        for candidate in [pid, responsible].compactMap({ $0 }) {
-            let candidatePath = candidate == pid ? path : LibProc.path(of: candidate)
-            guard let app = ProcessPaths.outermostApp(in: candidatePath) else { continue }
-            let bundle = Bundle(path: app)
-            return AppIdentity(
-                key: bundle?.bundleIdentifier ?? app, name: Self.displayName(app: app), kind: .app,
-                iconPath: app, detail: nil)
+        if let app = ProcessPaths.outermostApp(in: path) {
+            return appIdentity(for: app)
+        }
+        if let responsible = Responsibility.pid(for: pid),
+            let app = ProcessPaths.outermostApp(in: LibProc.path(of: responsible))
+        {
+            return appIdentity(for: app)
         }
         let executable = (path as NSString).lastPathComponent
         let name = Self.systemNames[bundleID ?? ""] ?? Self.systemNames[executable] ?? (executable.isEmpty ? "PID \(pid)" : executable)
         return AppIdentity(
             key: bundleID ?? "proc:\(path.isEmpty ? String(pid) : path)", name: name, kind: .system,
             iconPath: nil, detail: nil)
+    }
+
+    private func appIdentity(for app: String) -> AppIdentity {
+        let metadata: BundleMetadata
+        if let cached = appMetadata[app] {
+            metadata = cached
+        } else {
+            let bundle = Bundle(path: app)
+            metadata = BundleMetadata(key: bundle?.bundleIdentifier ?? app, name: Self.displayName(app: app))
+            appMetadata[app] = metadata
+        }
+        return AppIdentity(key: metadata.key, name: metadata.name, kind: .app, iconPath: app, detail: nil)
     }
 
     private static func displayName(app: String) -> String {
@@ -95,12 +120,15 @@ struct AppIdentity: Hashable, Sendable {
     private func simulator(of pid: pid_t) -> (udid: String, name: String)? {
         var current = pid
         for _ in 0..<8 {
+            if let cached = launchdSims[current] { return cached }
             guard let info = LibProc.bsdInfo(of: current) else { return nil }
             if info.name == "launchd_sim" {
                 guard let directory = ProcessPaths.simulatorDeviceDirectory(arguments: LibProc.arguments(of: current))
                 else { return nil }
                 let udid = (directory as NSString).lastPathComponent
-                return (udid, simulatorName(udid: udid, directory: directory))
+                let result = (udid, simulatorName(udid: udid, directory: directory))
+                launchdSims[current] = result
+                return result
             }
             guard info.parent > 1 else { return nil }
             current = info.parent
@@ -134,14 +162,47 @@ nonisolated enum Responsibility {
     }
 }
 
-/// App icons, read once per bundle.
+/// App icons rendered once at row size (22 pt @ 2x) and bounded in memory, instead of retaining
+/// multi-megabyte 1024×1024 `.icns` bitmap sets for every app ever seen.
 @MainActor enum IconCache {
-    private static var icons: [String: NSImage] = [:]
+    private static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 64
+        return cache
+    }()
+
+    private static let pointSize = NSSize(width: 22, height: 22)
 
     static func icon(for path: String) -> NSImage {
-        if let icon = icons[path] { return icon }
-        let icon = NSWorkspace.shared.icon(forFile: path)
-        icons[path] = icon
-        return icon
+        let key = path as NSString
+        if let icon = cache.object(forKey: key) { return icon }
+        let raw = NSWorkspace.shared.icon(forFile: path)
+        let small = downsample(raw)
+        cache.setObject(small, forKey: key)
+        return small
+    }
+
+    private static func downsample(_ source: NSImage) -> NSImage {
+        let pixels = 44  // 22 pt @ 2x Retina
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)
+        else {
+            source.size = pointSize
+            return source
+        }
+        rep.size = pointSize
+        NSGraphicsContext.saveGraphicsState()
+        if let context = NSGraphicsContext(bitmapImageRep: rep) {
+            NSGraphicsContext.current = context
+            context.imageInterpolation = .high
+            source.draw(
+                in: NSRect(origin: .zero, size: pointSize), from: .zero, operation: .copy, fraction: 1)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        let image = NSImage(size: pointSize)
+        image.addRepresentation(rep)
+        return image
     }
 }

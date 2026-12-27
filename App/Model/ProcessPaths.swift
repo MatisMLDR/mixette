@@ -59,4 +59,21 @@ nonisolated enum Recency: Equatable, Sendable {
             return minutes < 1 ? String(localized: "Just now") : String(localized: "\(minutes) min ago")
         }
     }
+
+    /// Whether two recency states render the exact same badge and status text in the UI.
+    func displaysSame(as other: Recency) -> Bool {
+        switch (self, other) {
+        case (.playing, .playing), (.idle, .idle): return true
+        case (.recent(let a), .recent(let b)): return Int(a / 60) == Int(b / 60)
+        default: return false
+        }
+    }
+
+    /// Seconds until this row's displayed label changes (next minute mark) or it expires past `window`.
+    func nextTransitionDelay(window: TimeInterval) -> TimeInterval? {
+        guard case .recent(let seconds) = self else { return nil }
+        let nextMinute = Double(Int(seconds / 60) + 1) * 60
+        let nextEvent = min(nextMinute, window)
+        return max(0.05, nextEvent - seconds)
+    }
 }

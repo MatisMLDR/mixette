@@ -32,7 +32,10 @@ struct DisplaySection: View {
                 }
             }
         }
-        .onAppear { model.refreshNative() }
+        .onAppear {
+            model.refreshNative()
+            model.refreshTrust()
+        }
     }
 }
 
@@ -85,13 +88,21 @@ private struct DisplayRowView: View {
                 Button {
                     onControl(.ddc)
                 } label: {
-                    Label("Display backlight (DDC)", systemImage: display.control == .ddc ? "checkmark" : "")
+                    if display.control == .ddc {
+                        Label("Display backlight (DDC)", systemImage: "checkmark")
+                    } else {
+                        Text("Display backlight (DDC)")
+                    }
                 }
                 .disabled(!display.hasDDC)
                 Button {
                     onControl(.software)
                 } label: {
-                    Label("Dim the image (macOS)", systemImage: display.control == .software ? "checkmark" : "")
+                    if display.control == .software {
+                        Label("Dim the image (macOS)", systemImage: "checkmark")
+                    } else {
+                        Text("Dim the image (macOS)")
+                    }
                 }
             }
         }

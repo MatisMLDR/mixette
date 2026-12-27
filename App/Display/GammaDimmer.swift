@@ -17,15 +17,31 @@ import CoreGraphics
 
     private var originals: [CGDirectDisplayID: Table] = [:]
     private var factors: [CGDirectDisplayID: Double] = [:]
+    /// Reused across slider drags and 60 Hz fade frames to avoid allocating 3 tables per frame.
+    private var scratchRed: [CGGammaValue] = []
+    private var scratchGreen: [CGGammaValue] = []
+    private var scratchBlue: [CGGammaValue] = []
 
-    func setBrightness(_ value: Double, for id: CGDirectDisplayID) {
-        factors[id] = Self.floor + (1 - Self.floor) * min(max(value, 0), 1)
-        apply(id)
+    func setBrightness(_ value: Double, for id: CGDirectDisplayID, apply immediate: Bool = true) {
+        let clamped = min(max(value, 0), 1)
+        if clamped >= 0.9999 {
+            clear(id)
+            return
+        }
+        factors[id] = Self.floor + (1 - Self.floor) * clamped
+        if immediate { apply(id) }
     }
 
     func clear(_ id: CGDirectDisplayID) {
-        guard factors.removeValue(forKey: id) != nil, let original = originals[id] else { return }
-        set(original, for: id)
+        let hadFactor = factors.removeValue(forKey: id) != nil
+        let original = originals.removeValue(forKey: id)
+        if hadFactor, let original { set(original, for: id) }
+    }
+
+    /// Drops disconnected displays or displays no longer controlled in software.
+    func prune(keeping activeIDs: Set<CGDirectDisplayID>) {
+        factors = factors.filter { activeIDs.contains($0.key) }
+        originals = originals.filter { activeIDs.contains($0.key) }
     }
 
     func reapplyAll() {
@@ -36,19 +52,27 @@ import CoreGraphics
     }
 
     func restoreAll() {
+        let hadAny = !factors.isEmpty || !originals.isEmpty
         factors = [:]
         originals = [:]
-        CGDisplayRestoreColorSyncSettings()
+        if hadAny { CGDisplayRestoreColorSyncSettings() }
     }
 
     private func apply(_ id: CGDirectDisplayID) {
         guard let factor = factors[id], let original = original(id) else { return }
+        let count = original.red.count
+        if scratchRed.count != count {
+            scratchRed = [CGGammaValue](repeating: 0, count: count)
+            scratchGreen = [CGGammaValue](repeating: 0, count: count)
+            scratchBlue = [CGGammaValue](repeating: 0, count: count)
+        }
         let scale = CGGammaValue(factor)
-        set(
-            Table(
-                red: original.red.map { $0 * scale }, green: original.green.map { $0 * scale },
-                blue: original.blue.map { $0 * scale }),
-            for: id)
+        for index in 0..<count {
+            scratchRed[index] = original.red[index] * scale
+            scratchGreen[index] = original.green[index] * scale
+            scratchBlue[index] = original.blue[index] * scale
+        }
+        _ = CGSetDisplayTransferByTable(id, UInt32(count), scratchRed, scratchGreen, scratchBlue)
     }
 
     /// Read before Mixette changes the display, so it holds the ColorSync calibration.

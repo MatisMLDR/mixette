@@ -101,6 +101,7 @@ nonisolated enum DDCDiscovery {
     }
 
     static func displays(for ids: [CGDirectDisplayID]) -> [CGDirectDisplayID: DDCDisplay] {
+        guard !ids.isEmpty else { return [:] }
         var services: [String: CFTypeRef] = [:]
         forEach("DCPAVServiceProxy") { entry, path in
             guard property(entry, "Location") as? String == "External", let token = DDCPacket.framebufferToken(in: path),
@@ -151,11 +152,14 @@ nonisolated enum DDCDiscovery {
             == kIOReturnSuccess
         else { return }
         defer { IOObjectRelease(iterator) }
-        while case let entry = IOIteratorNext(iterator), entry != 0 {
-            defer { IOObjectRelease(entry) }
-            var path = [CChar](repeating: 0, count: 1024)
-            guard IORegistryEntryGetPath(entry, kIOServicePlane, &path) == kIOReturnSuccess else { continue }
-            body(entry, String(decoding: path.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))
+        withUnsafeTemporaryAllocation(of: CChar.self, capacity: 1024) { buffer in
+            while case let entry = IOIteratorNext(iterator), entry != 0 {
+                defer { IOObjectRelease(entry) }
+                guard IORegistryEntryGetPath(entry, kIOServicePlane, buffer.baseAddress!) == kIOReturnSuccess else {
+                    continue
+                }
+                body(entry, String(cString: buffer.baseAddress!))
+            }
         }
     }
 

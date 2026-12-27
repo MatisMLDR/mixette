@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// DDC/CI messages, as sent through `IOAVServiceWriteI2C(service, 0x37, 0x51, …)`.
@@ -45,5 +46,20 @@ nonisolated enum BrightnessFade {
         let progress = min(max(elapsed / duration, 0), 1)
         let remaining = 1 - progress
         return (from + (to - from) * (1 - remaining * remaining * remaining), progress >= 1)
+    }
+}
+
+/// Finds which screen contains a pointer, including exact top/right screen edges where half-open
+/// `NSMouseInRect` returns false.
+nonisolated enum ScreenLocator {
+    static func index(of point: CGPoint, in frames: [CGRect]) -> Int? {
+        if let exact = frames.firstIndex(where: {
+            point.x >= $0.minX && point.x < $0.maxX && point.y >= $0.minY && point.y < $0.maxY
+        }) {
+            return exact
+        }
+        return frames.firstIndex(where: {
+            point.x >= $0.minX && point.x <= $0.maxX && point.y >= $0.minY && point.y <= $0.maxY
+        })
     }
 }

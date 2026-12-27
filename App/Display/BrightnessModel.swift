@@ -46,6 +46,9 @@ struct DisplayRow: Identifiable, Equatable {
     /// Fades started by the brightness keys. The row already holds the target; these are on screen.
     @ObservationIgnored private var fades: [CGDirectDisplayID: Fade] = [:]
     @ObservationIgnored private var fadeTimer: Timer?
+    @ObservationIgnored private var saveTimer: Timer?
+    @ObservationIgnored private var savedDirty = false
+    @ObservationIgnored private var reapplyTask: Task<Void, Never>?
     @ObservationIgnored private static let savedKey = "brightness"
     @ObservationIgnored private static let methodsKey = "brightnessOverrides"
     @ObservationIgnored private let log = Logger(subsystem: "app.matis.mixette", category: "display")
@@ -77,7 +80,10 @@ struct DisplayRow: Identifiable, Equatable {
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.dimmer.restoreAll() }
+            MainActor.assumeIsolated {
+                self?.flushSaved()
+                self?.dimmer.restoreAll()
+            }
         })
     }
 
@@ -101,10 +107,11 @@ struct DisplayRow: Identifiable, Equatable {
             startFading()
         } else {
             fades[id] = nil
+            stopFadingIfIdle()
             apply(displays[index], at: value)
         }
         saved[storageKey(id)] = value
-        UserDefaults.standard.set(saved, forKey: Self.savedKey)
+        scheduleSaveBrightness()
     }
 
     /// From the row's menu: the display's own backlight (DDC) or software dimming.
@@ -114,6 +121,7 @@ struct DisplayRow: Identifiable, Equatable {
         else { return }
         if displays[index].control == .software { dimmer.clear(id) }
         fades[id] = nil
+        stopFadingIfIdle()
         displays[index].control = control
         // The value now applies through the other method.
         displays[index].isKnown = true
@@ -127,10 +135,19 @@ struct DisplayRow: Identifiable, Equatable {
         keys.requestAccess()
     }
 
+    /// Called when the panel opens: Accessibility trust may have been granted or revoked in System Settings.
+    func refreshTrust() {
+        keys.refreshTrust()
+    }
+
     /// Called when the panel opens: the built-in display may have been changed by its own keys.
     func refreshNative() {
         for index in displays.indices where displays[index].control == .native {
-            if let value = NativeBrightness.brightness(displays[index].id) { displays[index].brightness = value }
+            if let value = NativeBrightness.brightness(displays[index].id),
+                abs(displays[index].brightness - value) > 0.0001
+            {
+                displays[index].brightness = value
+            }
         }
     }
 
@@ -164,6 +181,12 @@ struct DisplayRow: Identifiable, Equatable {
         fadeTimer = timer
     }
 
+    private func stopFadingIfIdle() {
+        guard fades.isEmpty else { return }
+        fadeTimer?.invalidate()
+        fadeTimer = nil
+    }
+
     private func stepFades() {
         let now = Date.now
         for (id, fade) in fades {
@@ -175,61 +198,68 @@ struct DisplayRow: Identifiable, Equatable {
             apply(row, at: step.value)
             if step.done { fades[id] = nil }
         }
-        if fades.isEmpty {
-            fadeTimer?.invalidate()
-            fadeTimer = nil
-        }
+        stopFadingIfIdle()
     }
 
     // MARK: - Keys
 
     private func handleKey(up: Bool, fine: Bool) -> Bool {
         let pointer = NSEvent.mouseLocation
-        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(pointer, $0.frame, false) }),
-            let id = Self.displayID(of: screen), let row = displays.first(where: { $0.id == id })
+        let screens = NSScreen.screens
+        guard let screenIndex = ScreenLocator.index(of: pointer, in: screens.map(\.frame)),
+            let id = Self.displayID(of: screens[screenIndex]),
+            let row = displays.first(where: { $0.id == id })
         else { return false }
         // macOS sets the built-in display itself, with its own overlay.
         if row.isBuiltin { return false }
         // From the target, not the level mid-fade: quick presses each count a full step.
         let value = BrightnessStep.next(row.brightness, up: up, fine: fine)
         setBrightness(value, for: id, fade: true)
-        hud.show(on: screen, name: row.name, value: value)
+        hud.show(on: screens[screenIndex], name: row.name, value: value)
         return true
     }
 
     // MARK: - Displays
 
     private func displaysChanged() {
-        refreshDisplays()
+        refreshDisplays(applyGamma: false)
         dimmer.reapplyAll()
         // macOS may reset the gamma tables once more after the notification.
-        Task { [weak self] in
+        reapplyTask?.cancel()
+        reapplyTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1.5))
+            guard !Task.isCancelled else { return }
             self?.dimmer.reapplyAll()
         }
     }
 
-    private func refreshDisplays() {
+    private func refreshDisplays(applyGamma: Bool = true) {
         let screens = NSScreen.screens.compactMap { screen in Self.displayID(of: screen).map { ($0, screen) } }
-        let external = screens.map(\.0).filter { CGDisplayIsBuiltin($0) == 0 && !NativeBrightness.canChange($0) }
+        let canChangeNative = Dictionary(uniqueKeysWithValues: screens.map { ($0.0, NativeBrightness.canChange($0.0)) })
+        let external = screens.map(\.0).filter { CGDisplayIsBuiltin($0) == 0 && canChangeNative[$0] != true }
         ddc = DDCDiscovery.displays(for: external)
 
         // Two displays of one model can share vendor, model and serial (cheap displays repeat a serial):
         // each then also gets the UUID macOS keeps for it, so it has its own settings.
         let bases = screens.map { Self.baseKey($0.0) }
+        var baseCounts: [String: Int] = [:]
+        for base in bases { baseCounts[base, default: 0] += 1 }
         storageKeys = [:]
         for ((id, _), base) in zip(screens, bases) {
-            storageKeys[id] = bases.filter { $0 == base }.count > 1 ? Self.uuidKey(id, base: base) : base
+            storageKeys[id] = (baseCounts[base] ?? 0) > 1 ? Self.uuidKey(id, base: base) : base
         }
 
         var rows: [DisplayRow] = []
+        var softwareIDs = Set<CGDirectDisplayID>()
+        var connectedIDs = Set<CGDirectDisplayID>()
         for (id, screen) in screens {
+            connectedIDs.insert(id)
             let key = storageKey(id)
             // A display told apart from its twin starts from the settings they used to share.
             let base = Self.baseKey(id)
             let hasDDC = ddc[id] != nil
             let control: DisplayRow.Control
-            if NativeBrightness.canChange(id) {
+            if canChangeNative[id] == true {
                 control = .native
             } else if hasDDC, (methods[key] ?? methods[base]) == DisplayRow.Control.ddc.rawValue {
                 control = .ddc
@@ -247,18 +277,45 @@ struct DisplayRow: Identifiable, Equatable {
                 row.brightness = value
                 row.isKnown = true
             }
-            if control == .software, row.brightness < 1 { dimmer.setBrightness(row.brightness, for: id) }
+            if control == .software {
+                softwareIDs.insert(id)
+                if row.brightness < 1 { dimmer.setBrightness(row.brightness, for: id, apply: applyGamma) }
+            }
             rows.append(row)
         }
+        dimmer.prune(keeping: softwareIDs)
+        fades = fades.filter { connectedIDs.contains($0.key) }
+        stopFadingIfIdle()
         // Built-in first, then left to right as the displays are arranged.
         rows.sort { a, b in
             if a.isBuiltin != b.isBuiltin { return a.isBuiltin }
             return CGDisplayBounds(a.id).minX < CGDisplayBounds(b.id).minX
         }
         if rows != displays { displays = rows }
+        // Disable the global keyboard event tap when only the built-in display is connected.
+        keys.setActive(rows.contains { !$0.isBuiltin })
         log.info(
             "displays: \(rows.map { "\($0.name) #\($0.id) [\($0.control.rawValue)] \(self.ddc[$0.id]?.token ?? "no DDC")" }.joined(separator: ", "), privacy: .public)"
         )
+    }
+
+    /// Coalesces rapid slider drags and repeated brightness key presses into one UserDefaults write.
+    private func scheduleSaveBrightness() {
+        savedDirty = true
+        saveTimer?.invalidate()
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushSaved() }
+        }
+        timer.tolerance = 0.1
+        saveTimer = timer
+    }
+
+    private func flushSaved() {
+        saveTimer?.invalidate()
+        saveTimer = nil
+        guard savedDirty else { return }
+        savedDirty = false
+        UserDefaults.standard.set(saved, forKey: Self.savedKey)
     }
 
     private static func displayID(of screen: NSScreen) -> CGDirectDisplayID? {
