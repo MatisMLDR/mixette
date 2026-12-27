@@ -4,6 +4,30 @@ All notable changes to Mixette are documented here. The format follows [Keep a C
 
 ## [Unreleased]
 
+## [1.0.2]
+
+### Changed
+
+- Audio taps now suspend their real-time IOProc after 3 seconds of silence and release after 60 seconds, eliminating background audio CPU usage for idle apps
+- Disable unused microphone input streams on duplex output devices (such as AirPods and USB headsets) when tapping audio
+- Vectorize steady-state audio rendering with SIMD4 and skip redundant buffer zeroing
+- Eliminate idle background polling timers for Accessibility trust, recency labels when the panel is closed, and tap level logging when no tap is active
+- Disable the global keyboard event tap when only the built-in display is connected, and fast-path reject regular keystrokes
+- Reduce Core Audio IPC calls by refreshing only processes whose state changed and ignoring Mixette's own process
+- Coalesce `UserDefaults` writes while dragging volume and brightness sliders
+- Downsample and bound cached app icons, cache process bundle and simulator lookups, and reuse gamma table buffers during fades
+
+### Fixed
+
+- Prevent an infinite permission prompt loop if System Audio Recording stays undecided
+- Detect brightness keys even when the pointer is at the top or right edge of an external display
+- Detect Accessibility permission revocation and cleanly tear down the event tap
+- Retry tap creation after resetting a failed app back to 100 %
+- Remove silent apps immediately from the panel when reset to 100 %
+- Clean up dead process entries in `ProcessMonitor` and disconnected displays in `GammaDimmer`
+- Avoid duplicate gamma reapplications and overlapping post-wake reapply tasks
+- Remove floating-point drift on volume ramps and fix missing SF Symbol warnings in the display context menu
+
 ## [1.0.1]
 
 ### Fixed
